@@ -463,9 +463,8 @@ def bara(files, match, unmatch, serve):
               source.selected.indices = [];
               return;
             }
-            const filename = source.data["filename"][idx[0]];
-            window.location.hash = "#" + filename;
-            fetchAndReplaceBokehDocument(filename);
+            // The hashchange handler in index.html loads the collection page.
+            window.location.hash = "#" + source.data["filename"][idx[0]];
           }
         """))
         return table
@@ -475,8 +474,8 @@ def bara(files, match, unmatch, serve):
         dropdown.js_on_change("value", CustomJS(code="""
           console.log('dropdown: ' + this.value, this.toString())
           if (this.value != "") {
+            // The hashchange handler in index.html loads the collection page.
             window.location.hash = "#" + this.value;
-            fetchAndReplaceBokehDocument(this.value);
           } else {
             // Empty option selected: navigate back to the index page.
             window.location.hash = "";
@@ -559,8 +558,8 @@ def bara(files, match, unmatch, serve):
         });
         dropdown.on_change(dropdown.properties.value, function() {
           if (dropdown.value != "") {
+            // onhashchange loads the collection page.
             window.location.hash = "#" + dropdown.value;
-            fetchAndReplaceBokehDocument(dropdown.value);
           } else {
             // Empty option selected: navigate back to the index page.
             window.location.hash = "";
