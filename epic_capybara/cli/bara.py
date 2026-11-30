@@ -525,7 +525,7 @@ def bara(files, match, unmatch, serve):
             const y2 = new Float64Array(nbins + 1);
             for (let i = 0; i <= nbins; i++) {
               const n = series.counts[Math.min(i, nbins - 1)];
-              x[i] = plot.x_min + plot.x_width * i / nbins;
+              x[i] = plot.x_min + plot.x_width * (i / nbins);
               y[i] = n;
               y1[i] = n - Math.sqrt(n);
               y2[i] = n + Math.sqrt(n);
