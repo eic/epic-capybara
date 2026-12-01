@@ -1,4 +1,6 @@
+import concurrent.futures
 import gzip
+import multiprocessing
 import os
 import re
 
@@ -258,6 +260,235 @@ def _contents_differ(a, b, flat_a, flat_b):
 
 
 
+def _compare_leaf(key, arrays, labels):
+    """Compare one leaf across the input files and histogram it.
+
+    ``arrays`` holds the leaf's array for each input file, in order (None
+    where a file lacks the leaf). Returns a dict with the plot data, the
+    (pvalue, ks_pvalue, ad_pvalue) of each test against the previous file,
+    and the messages to log, so that leaves can be processed in any order or
+    in parallel and the results combined afterwards. Messages are returned
+    rather than printed to keep the log in leaf order.
+    """
+    result = {
+        "messages": [],
+        "branch_name": None,
+        "plot": None,
+        "missing_files": False,
+        "tests": [],
+        "leaf_matches": False,
+    }
+
+    def log(message, err=False):
+        result["messages"].append((message, err))
+
+    present = [a for a in arrays if a is not None]
+    types = [str(ak.type(a)) for a in present]
+    if any("string" in t for t in types):
+        log(f"String value detected for key \"{key}\". Skipping...")
+        return result
+    if any("bool" in t for t in types):
+        log(f"Bool value detected for key \"{key}\". Skipping...")
+        return result
+    if any(a.layout.minmax_depth[0] < 2 for a in present):
+        # Not possible for PODIO, here for general ROOT file support
+        log(f"Skipping non-array branch \"{key}\"")
+        return result
+
+    # Flatten each array to numpy once, and reuse it below for the axis
+    # range, the comparisons and the histograms: awkward operations have
+    # a large per-call overhead compared to the small arrays at hand.
+    flat = [None if a is None else _flat_numpy(a) for a in arrays]
+    finite = [x[np.isfinite(x)] for x in flat if x is not None]
+    finite = [x for x in finite if x.size > 0]
+
+    x_min = min((x.min() for x in finite), default=None)
+    if x_min is None:
+        return result
+    nbins = 10
+
+    if any("* uint" in t or "* int" in t for t in types):
+        x_max = max((x.max() for x in finite), default=None)
+        x_range = integer_axis_range(x_min, x_max)
+        nbins = int(min(100, x_range))
+    else:
+        x_range = max(((x - x_min).max() for x in finite), default=None)
+        x_range = x_range * 1.1
+
+    if x_range == 0:
+        x_range = 1
+
+    if "." in key:
+        branch_name = key.split(".", 1)[0]
+        leaf_name = key
+    else:
+        branch_name = key
+        leaf_name = key
+
+    # Plots are stored as compact histogram data and rendered client-side
+    # by buildCollectionLayout() in index.html. Serializing full Bokeh
+    # documents instead made the per-collection files ~10x larger.
+    plot = {"x_axis_label": leaf_name, "x_min": float(x_min), "x_width": float(x_range), "series": []}
+    if x_range < 1.:
+        plot["x_format"] = "%.2g"
+    result["branch_name"] = branch_name
+    result["plot"] = plot
+    y_max = 0
+
+    prev_file_arr = None
+    prev_flat = None
+
+    leaf_min_pvalue = 1.0
+    if len(present) != len(arrays):
+        # not every file has the key
+        result["missing_files"] = True
+        leaf_min_pvalue = 0.0
+
+    for file_index, (file_arr, label) in enumerate(zip(arrays, labels)):
+        if file_index >= len(_VIS_PARAMS):
+            break
+        if file_arr is None:
+            continue
+        flat_a = flat[file_index]
+
+        # diff, KS and Anderson-Darling k-sample tests
+        pvalue = None
+        ks_pvalue = None
+        ad_pvalue = None
+        if prev_file_arr is not None:
+            flat_b = prev_flat
+            if _contents_differ(file_arr, prev_file_arr, flat_a, flat_b):
+                if len(flat_a) > 0 and len(flat_b) > 0:
+                    # We can only apply the tests on non-empty arrays
+                    # Fast path: identical flattened contents
+                    if (flat_a.shape == flat_b.shape
+                            and np.array_equal(flat_a, flat_b)):
+                        ks_pvalue = 1.0
+                        ad_pvalue = 1.0
+                    else:
+                        ks_pvalue = kstest(flat_a, flat_b).pvalue
+                        # AD cost grows ~linearly with sample size and
+                        # dominates the total runtime for high-multiplicity
+                        # collections. Subsample above _AD_MAX_N per side:
+                        # AD at N=1e4 already resolves p-values well below
+                        # any threshold we colour on, so larger samples buy
+                        # no useful sensitivity.
+                        rng = _ad_rng(key)
+                        ad_a, ad_b = flat_a, flat_b
+                        if len(ad_a) > _AD_MAX_N:
+                            ad_a = rng.choice(ad_a, _AD_MAX_N, replace=False)
+                        if len(ad_b) > _AD_MAX_N:
+                            ad_b = rng.choice(ad_b, _AD_MAX_N, replace=False)
+                        try:
+                            # anderson_ksamp fails if all samples are
+                            # identical or if there are too few distinct
+                            # values.
+                            ad_pvalue = float(_ad_midrank_permutation_pvalue(
+                                ad_a, ad_b,
+                                # n_resamples sets p-value resolution;
+                                # batch bounds peak memory (permutations
+                                # are otherwise materialized all at once,
+                                # which OOMs on large samples).
+                                n_resamples=999, batch=200,
+                                # Seed the permutation RNG from the same
+                                # per-key stream used for subsampling so
+                                # the reported p-value is reproducible.
+                                rng=rng,
+                            ))
+                        except (ValueError, TypeError):
+                            ad_pvalue = None
+                    if ad_pvalue is None:
+                        pvalue = ks_pvalue
+                    else:
+                        pvalue = min(ks_pvalue, ad_pvalue)
+                else:
+                    ks_pvalue = 0
+                    ad_pvalue = 0
+                    pvalue = 0
+                log(key)
+                log(f"p_KS = {ks_pvalue:.3f} "
+                    + (f"p_AD = {ad_pvalue:.3f}" if ad_pvalue is not None else "p_AD = n/a"))
+                log(str(prev_file_arr))
+                log(str(file_arr))
+                result["tests"].append((pvalue, ks_pvalue, ad_pvalue))
+                leaf_min_pvalue = min(leaf_min_pvalue, pvalue)
+
+        # Figure
+        h = (
+            Hist.new
+            .Reg(nbins, 0, x_range, name="x", label=key)
+            .Int64()
+        )
+        h.fill(x=flat_a - x_min)
+
+        ys, _ = h.to_numpy()
+        y0 = np.concatenate([ys, [ys[-1]]])
+        legend_parts = [label]
+        if ks_pvalue is not None:
+            legend_parts.append(f"{100*ks_pvalue:.0f}%CL KS")
+        if ad_pvalue is not None:
+            legend_parts.append(f"{100*ad_pvalue:.0f}%CL AD")
+        plot["series"].append({
+            "style": file_index,
+            "legend_label": "\n".join(legend_parts),
+            "counts": ys.tolist(),
+        })
+
+        y_max = max(y_max, np.max(y0 + np.sqrt(y0)))
+        prev_file_arr = file_arr
+        prev_flat = flat_a
+
+    result["leaf_matches"] = leaf_min_pvalue == 1.0
+
+    x_bounds = (x_min - 0.05 * x_range, x_min + 1.05 * x_range)
+    y_bounds = (- 0.05 * y_max, 1.05 * y_max)
+    # Set y range for histograms
+    if np.all(np.isfinite(x_bounds)):
+        plot["x_range"] = [float(v) for v in x_bounds]
+    else:
+        log(f"overflow while calculating x bounds for \"{key}\"", err=True)
+    if np.all(np.isfinite(y_bounds)):
+        plot["y_range"] = [float(v) for v in y_bounds]
+    else:
+        log(f"overflow while calculating y bounds for \"{key}\"", err=True)
+    return result
+
+
+def _collect_leaf_results(results, collection_plots, collection_with_diffs, collection_ks_pvalue,
+                          collection_ad_pvalue, collection_matching_count):
+    """Log the messages of each leaf and combine the per-collection results."""
+    for result in results:
+        for message, err in result["messages"]:
+            if err:
+                click.secho(message, fg="red", err=True)
+            else:
+                click.echo(message)
+        if result["plot"] is None:
+            continue
+        branch_name = result["branch_name"]
+        collection_plots.setdefault(branch_name, []).append(result["plot"])
+        if result["missing_files"]:
+            collection_with_diffs[branch_name] = 0.0
+        for pvalue, ks_pvalue, ad_pvalue in result["tests"]:
+            collection_with_diffs[branch_name] = min(pvalue, collection_with_diffs.get(branch_name, 1.))
+            collection_ks_pvalue[branch_name] = min(ks_pvalue, collection_ks_pvalue.get(branch_name, 1.))
+            if ad_pvalue is not None:
+                collection_ad_pvalue[branch_name] = min(ad_pvalue, collection_ad_pvalue.get(branch_name, 1.))
+        if result["leaf_matches"]:
+            collection_matching_count[branch_name] = collection_matching_count.get(branch_name, 0) + 1
+
+
+def _compare_leaf_star(args):
+    return _compare_leaf(*args)
+
+
+def _available_cpus():
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 1
+
+
 @click.command()
 @click.argument("files", type=click.File('rb'), nargs=-1)
 @click.option(
@@ -269,11 +500,15 @@ def _contents_differ(a, b, flat_a, flat_b):
     help="Exclude collections with names matching a regex"
 )
 @click.option(
+    "-j", "--jobs", type=click.IntRange(min=0), default=1, show_default=True,
+    help="Number of processes used to compare the leaves (0: number of available CPUs)"
+)
+@click.option(
     "--serve", is_flag=True,
     default=False,
     help="Run a local HTTP server to view the report"
 )
-def bara(files, match, unmatch, serve):
+def bara(files, match, unmatch, jobs, serve):
     arr = {}
 
     match = list(map(re.compile, match))
@@ -310,179 +545,29 @@ def bara(files, match, unmatch, serve):
     collection_ad_pvalue = {}
     collection_matching_count = {}
 
-    for key in sorted(arr.keys()):
-        types = [str(ak.type(a)) for a in arr[key].values()]
-        if any("string" in t for t in types):
-            click.echo(f"String value detected for key \"{key}\". Skipping...")
-            continue
-        if any("bool" in t for t in types):
-            click.echo(f"Bool value detected for key \"{key}\". Skipping...")
-            continue
-        if any(a.layout.minmax_depth[0] < 2 for a in arr[key].values()):
-            # Not possible for PODIO, here for general ROOT file support
-            print(f"Skipping non-array branch \"{key}\"")
-            continue
+    def leaf_args():
+        for key in sorted(arr.keys()):
+            yield key, [arr[key].get(_file) for _file in files], labels
 
-        # Flatten each array to numpy once, and reuse it below for the axis
-        # range, the comparisons and the histograms: awkward operations have
-        # a large per-call overhead compared to the small arrays at hand.
-        flat = {_file: _flat_numpy(a) for _file, a in arr[key].items()}
-        finite = [x[np.isfinite(x)] for x in flat.values()]
-        finite = [x for x in finite if x.size > 0]
+    if jobs == 0:
+        jobs = _available_cpus()
+    if jobs > 1:
+        # Leaves are independent (the AD RNG is seeded per leaf), so they can
+        # be compared in worker processes; results come back in leaf order.
+        executor = concurrent.futures.ProcessPoolExecutor(
+            max_workers=jobs, mp_context=multiprocessing.get_context("spawn"))
+        results = executor.map(_compare_leaf_star, leaf_args(), chunksize=8)
+    else:
+        executor = None
+        results = map(_compare_leaf_star, leaf_args())
 
-        x_min = min((x.min() for x in finite), default=None)
-        if x_min is None:
-            continue
-        nbins = 10
-
-        if any("* uint" in t or "* int" in t for t in types):
-            x_max = max((x.max() for x in finite), default=None)
-            x_range = integer_axis_range(x_min, x_max)
-            nbins = int(min(100, x_range))
-        else:
-            x_range = max(((x - x_min).max() for x in finite), default=None)
-            x_range = x_range * 1.1
-
-        if x_range == 0:
-            x_range = 1
-
-        if "." in key:
-            branch_name = key.split(".", 1)[0]
-            leaf_name = key
-        else:
-            branch_name = key
-            leaf_name = key
-
-        # Plots are stored as compact histogram data and rendered client-side
-        # by buildCollectionLayout() in index.html. Serializing full Bokeh
-        # documents instead made the per-collection files ~10x larger.
-        plot = {"x_axis_label": leaf_name, "x_min": float(x_min), "x_width": float(x_range), "series": []}
-        if x_range < 1.:
-            plot["x_format"] = "%.2g"
-        collection_plots.setdefault(branch_name, []).append(plot)
-        y_max = 0
-
-        prev_file_arr = None
-        prev_flat = None
-
-        leaf_min_pvalue = 1.0
-        if set(arr[key].keys()) != set(files):
-            # not every file has the key
-            collection_with_diffs[branch_name] = 0.0
-            leaf_min_pvalue = 0.0
-
-        for file_index, (_file, label) in enumerate(zip(files, labels)):
-            if file_index >= len(_VIS_PARAMS):
-                break
-            if _file not in arr[key]:
-                continue
-            file_arr = arr[key][_file]
-            flat_a = flat[_file]
-
-            # diff, KS and Anderson-Darling k-sample tests
-            pvalue = None
-            ks_pvalue = None
-            ad_pvalue = None
-            if prev_file_arr is not None:
-                flat_b = prev_flat
-                if _contents_differ(file_arr, prev_file_arr, flat_a, flat_b):
-                    if len(flat_a) > 0 and len(flat_b) > 0:
-                        # We can only apply the tests on non-empty arrays
-                        # Fast path: identical flattened contents
-                        if (flat_a.shape == flat_b.shape
-                                and np.array_equal(flat_a, flat_b)):
-                            ks_pvalue = 1.0
-                            ad_pvalue = 1.0
-                        else:
-                            ks_pvalue = kstest(flat_a, flat_b).pvalue
-                            # AD cost grows ~linearly with sample size and
-                            # dominates the total runtime for high-multiplicity
-                            # collections. Subsample above _AD_MAX_N per side:
-                            # AD at N=1e4 already resolves p-values well below
-                            # any threshold we colour on, so larger samples buy
-                            # no useful sensitivity.
-                            rng = _ad_rng(key)
-                            ad_a, ad_b = flat_a, flat_b
-                            if len(ad_a) > _AD_MAX_N:
-                                ad_a = rng.choice(ad_a, _AD_MAX_N, replace=False)
-                            if len(ad_b) > _AD_MAX_N:
-                                ad_b = rng.choice(ad_b, _AD_MAX_N, replace=False)
-                            try:
-                                # anderson_ksamp fails if all samples are
-                                # identical or if there are too few distinct
-                                # values.
-                                ad_pvalue = float(_ad_midrank_permutation_pvalue(
-                                    ad_a, ad_b,
-                                    # n_resamples sets p-value resolution;
-                                    # batch bounds peak memory (permutations
-                                    # are otherwise materialized all at once,
-                                    # which OOMs on large samples).
-                                    n_resamples=999, batch=200,
-                                    # Seed the permutation RNG from the same
-                                    # per-key stream used for subsampling so
-                                    # the reported p-value is reproducible.
-                                    rng=rng,
-                                ))
-                            except (ValueError, TypeError):
-                                ad_pvalue = None
-                        if ad_pvalue is None:
-                            pvalue = ks_pvalue
-                        else:
-                            pvalue = min(ks_pvalue, ad_pvalue)
-                    else:
-                        ks_pvalue = 0
-                        ad_pvalue = 0
-                        pvalue = 0
-                    print(key)
-                    print(f"p_KS = {ks_pvalue:.3f}",
-                          f"p_AD = {ad_pvalue:.3f}" if ad_pvalue is not None else "p_AD = n/a")
-                    print(prev_file_arr)
-                    print(file_arr)
-                    collection_with_diffs[branch_name] = min(pvalue, collection_with_diffs.get(branch_name, 1.))
-                    collection_ks_pvalue[branch_name] = min(ks_pvalue, collection_ks_pvalue.get(branch_name, 1.))
-                    if ad_pvalue is not None:
-                        collection_ad_pvalue[branch_name] = min(ad_pvalue, collection_ad_pvalue.get(branch_name, 1.))
-                    leaf_min_pvalue = min(leaf_min_pvalue, pvalue)
-
-            # Figure
-            h = (
-                Hist.new
-                .Reg(nbins, 0, x_range, name="x", label=key)
-                .Int64()
-            )
-            h.fill(x=flat_a - x_min)
-
-            ys, _ = h.to_numpy()
-            y0 = np.concatenate([ys, [ys[-1]]])
-            legend_parts = [label]
-            if ks_pvalue is not None:
-                legend_parts.append(f"{100*ks_pvalue:.0f}%CL KS")
-            if ad_pvalue is not None:
-                legend_parts.append(f"{100*ad_pvalue:.0f}%CL AD")
-            plot["series"].append({
-                "style": file_index,
-                "legend_label": "\n".join(legend_parts),
-                "counts": ys.tolist(),
-            })
-
-            y_max = max(y_max, np.max(y0 + np.sqrt(y0)))
-            prev_file_arr = file_arr
-            prev_flat = flat_a
-
-        if leaf_min_pvalue == 1.0:
-            collection_matching_count[branch_name] = collection_matching_count.get(branch_name, 0) + 1
-
-        x_bounds = (x_min - 0.05 * x_range, x_min + 1.05 * x_range)
-        y_bounds = (- 0.05 * y_max, 1.05 * y_max)
-        # Set y range for histograms
-        if np.all(np.isfinite(x_bounds)):
-            plot["x_range"] = [float(v) for v in x_bounds]
-        else:
-            click.secho(f"overflow while calculating x bounds for \"{key}\"", fg="red", err=True)
-        if np.all(np.isfinite(y_bounds)):
-            plot["y_range"] = [float(v) for v in y_bounds]
-        else:
-            click.secho(f"overflow while calculating y bounds for \"{key}\"", fg="red", err=True)
+    try:
+        _collect_leaf_results(
+            results, collection_plots, collection_with_diffs, collection_ks_pvalue,
+            collection_ad_pvalue, collection_matching_count)
+    finally:
+        if executor is not None:
+            executor.shutdown(cancel_futures=True)
 
     def to_filename(branch_name):
         return branch_name.replace("#", "__pound__").replace("/", "__underscore__")
