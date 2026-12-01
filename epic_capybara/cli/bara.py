@@ -87,6 +87,49 @@ def _normalize_key(key):
     return re.sub(r'\[\d+\]$', '', field_part)
 
 
+def _prime_rntuple_fields(tree):
+    """Fill uproot's per-field cache of RNTuple sub-fields in one pass.
+
+    uproot computes ``RField.fields`` by scanning all field records of the
+    RNTuple, so listing every key of an RNTuple with N fields costs O(N^2)
+    (~25 s for a typical EICrecon output with ~10k fields). This builds the
+    same lists (in the same order, with anonymous fields replaced by their
+    children) in O(N). Does nothing for TTrees, or if uproot's internals
+    differ from what is expected.
+    """
+    try:
+        rntuple = tree.ntuple
+        records = rntuple.field_records
+        all_fields = rntuple.all_fields
+        if not all(hasattr(f, "_fields") for f in all_fields):
+            return
+        children = {}
+        for i, record in enumerate(records):
+            parent = record.parent_field_id
+            if parent != i:
+                children.setdefault(parent, []).append(i)
+        resolved = {}
+
+        def fields_of(fid):
+            if fid not in resolved:
+                fields = []
+                for i in children.get(fid, ()):
+                    if all_fields[i].is_anonymous:
+                        # for anonymous fields, uproot uses their children instead
+                        fields.extend(fields_of(i))
+                    else:
+                        fields.append(all_fields[i])
+                resolved[fid] = fields
+            return resolved[fid]
+
+        for fid, field in enumerate(all_fields):
+            if field._fields is None:
+                field._fields = fields_of(fid)
+    except Exception:
+        # Fall back to uproot's own (slower) implementation
+        return
+
+
 def match_filter(key, match, unmatch):
     accept = True
     if match:
@@ -123,15 +166,17 @@ def bara(files, match, unmatch, serve):
 
     for _file in files:
         tree = uproot.open(_file)["events"]
+        _prime_rntuple_fields(tree)
+        tree_keys = tree.keys(recursive=True)
 
         sort_by_evtnum = None
         for evtnum_key in ["EventHeader/EventHeader.eventNumber", "EventHeader.eventNumber"]:
-            if evtnum_key in tree.keys(recursive=True):
+            if evtnum_key in tree_keys:
                 evtnum = tree[evtnum_key].array()
                 sort_by_evtnum = ak.argsort(ak.flatten(evtnum))
                 break
 
-        for key in tree.keys(recursive=True):
+        for key in tree_keys:
             if not key.startswith("PARAMETERS") and _is_leaf(tree[key]):
                 normalized = _normalize_key(key)
                 if match_filter(normalized, match, unmatch):
