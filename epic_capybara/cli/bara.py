@@ -8,16 +8,23 @@ import numpy as np
 import uproot
 from bokeh.events import DocumentReady
 from bokeh.io import curdoc
-from bokeh.layouts import gridplot
 from bokeh.models import ColumnDataSource
-from bokeh.models import CustomJSExpr
-from bokeh.models import Range1d
-from bokeh.models import PrintfTickFormatter
-from bokeh.plotting import figure, output_file, save
+from bokeh.plotting import output_file, save
+from bokeh.resources import Resources
 from hist import Hist
 from scipy.stats import PermutationMethod, anderson_ksamp, kstest
 
 from ..util import integer_axis_range, skip_common_prefix
+
+# Line color, width, dash and hatch pattern for the histogram of each input
+# file, in order. Consumed client-side when rendering the plots. Dashes are
+# given as explicit patterns (solid, dashed, dotted), as Bokeh resolves them in
+# Python; BokehJS draws the named patterns differently.
+_VIS_PARAMS = [
+    ("green", 1.5, [], " "),
+    ("red", 3, [6], ","),
+    ("blue", 2, [2, 4], "."),
+]
 
 # Cap Anderson-Darling sample size to keep runtime bounded on
 # high-multiplicity collections.
@@ -37,11 +44,6 @@ def _ad_rng(key):
     digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
     return np.random.default_rng(int.from_bytes(digest, "little"))
 
-_MIDPOINT_EXPR_CODE = """
-const y1 = this.data.y1;
-const y2 = this.data.y2;
-return y1.map((v, i) => (v + y2[i]) / 2);
-"""
 
 
 def _is_leaf(obj):
@@ -142,12 +144,11 @@ def bara(files, match, unmatch, serve):
     paths = skip_common_prefix([reversed(list(path)) for path in paths])
     labels = ["/".join(reversed(list(reversed_path))) for reversed_path in paths]
 
-    collection_figs = {}
+    collection_plots = {}
     collection_with_diffs = {}
     collection_ks_pvalue = {}
     collection_ad_pvalue = {}
     collection_matching_count = {}
-    collection_step_exprs = {}
 
     for key in sorted(arr.keys()):
         if any("string" in str(ak.type(a)) for a in arr[key].values()):
@@ -194,22 +195,16 @@ def bara(files, match, unmatch, serve):
             branch_name = key
             leaf_name = key
 
-        midpoint_expr = collection_step_exprs.setdefault(
-            branch_name,
-            CustomJSExpr(code=_MIDPOINT_EXPR_CODE),
-        )
-        fig = figure(x_axis_label=leaf_name, y_axis_label="Entries")
+        # Plots are stored as compact histogram data and rendered client-side
+        # by buildCollectionLayout() in index.html. Serializing full Bokeh
+        # documents instead made the per-collection files ~10x larger.
+        plot = {"x_axis_label": leaf_name, "x_min": float(x_min), "x_width": float(x_range), "series": []}
         if x_range < 1.:
-            fig.xaxis.formatter = PrintfTickFormatter(format="%.2g")
-        collection_figs.setdefault(branch_name, []).append(fig)
+            plot["x_format"] = "%.2g"
+        collection_plots.setdefault(branch_name, []).append(plot)
         y_max = 0
 
         prev_file_arr = None
-        vis_params = [
-          ("green", 1.5, "solid", " "),
-          ("red", 3, "dashed", ","),
-          ("blue", 2, "dotted", "."),
-        ]
 
         leaf_min_pvalue = 1.0
         if set(arr[key].keys()) != set(files):
@@ -217,7 +212,9 @@ def bara(files, match, unmatch, serve):
             collection_with_diffs[branch_name] = 0.0
             leaf_min_pvalue = 0.0
 
-        for _file, label, (color, line_width, line_dash, hatch_pattern) in zip(files, labels, vis_params):
+        for file_index, (_file, label) in enumerate(zip(files, labels)):
+            if file_index >= len(_VIS_PARAMS):
+                break
             if _file not in arr[key]:
                 continue
             file_arr = arr[key][_file]
@@ -302,48 +299,18 @@ def bara(files, match, unmatch, serve):
             )
             h.fill(x=ak.flatten(file_arr - x_min, axis=None))
 
-            ys, edges = h.to_numpy()
+            ys, _ = h.to_numpy()
             y0 = np.concatenate([ys, [ys[-1]]])
             legend_parts = [label]
             if ks_pvalue is not None:
                 legend_parts.append(f"{100*ks_pvalue:.0f}%CL KS")
             if ad_pvalue is not None:
                 legend_parts.append(f"{100*ad_pvalue:.0f}%CL AD")
-            legend_label = "\n".join(legend_parts)
-            source = ColumnDataSource(
-                {
-                    "x": edges + x_min,
-                    "y1": y0 - np.sqrt(y0),
-                    "y2": y0 + np.sqrt(y0),
-                }
-            )
-            step_r = fig.step(
-                x="x",
-                y={"expr": midpoint_expr},
-                mode="after",
-                source=source,
-                legend_label=legend_label,
-                line_color=color,
-                line_width=line_width,
-                line_dash=line_dash,
-            )
-            step_r.nonselection_glyph = step_r.glyph
-            varea_r = fig.varea_step(
-                x="x",
-                y1="y1",
-                y2="y2",
-                step_mode="after",
-                source=source,
-                legend_label=legend_label,
-                fill_color=color if hatch_pattern == " " else None,
-                fill_alpha=0.25,
-                hatch_color=color,
-                hatch_alpha=0.5,
-                hatch_pattern=hatch_pattern,
-            )
-            varea_r.nonselection_glyph = varea_r.glyph
-            fig.legend.background_fill_alpha = 0.5 # make legend more transparent
-            fig.legend.location = "top_left" # left-align so glyph markers stay inside the canvas
+            plot["series"].append({
+                "style": file_index,
+                "legend_label": "\n".join(legend_parts),
+                "counts": ys.tolist(),
+            })
 
             y_max = max(y_max, np.max(y0 + np.sqrt(y0)))
             prev_file_arr = file_arr
@@ -355,21 +322,11 @@ def bara(files, match, unmatch, serve):
         y_bounds = (- 0.05 * y_max, 1.05 * y_max)
         # Set y range for histograms
         if np.all(np.isfinite(x_bounds)):
-            try:
-                fig.x_range = Range1d(
-                    *x_bounds,
-                    bounds=x_bounds)
-            except ValueError as e:
-                click.secho(str(e), fg="red", err=True)
+            plot["x_range"] = [float(v) for v in x_bounds]
         else:
             click.secho(f"overflow while calculating x bounds for \"{key}\"", fg="red", err=True)
         if np.all(np.isfinite(y_bounds)):
-            try:
-                fig.y_range = Range1d(
-                    *y_bounds,
-                    bounds=y_bounds)
-            except ValueError as e:
-                click.secho(str(e), fg="red", err=True)
+            plot["y_range"] = [float(v) for v in y_bounds]
         else:
             click.secho(f"overflow while calculating y bounds for \"{key}\"", fg="red", err=True)
 
@@ -392,7 +349,7 @@ def bara(files, match, unmatch, serve):
         return key
 
     options = [("", "")]
-    for collection_name, figs in sorted(collection_figs.items(), key=option_key):
+    for collection_name, figs in sorted(collection_plots.items(), key=option_key):
         marker = ""
         if collection_name in collection_with_diffs:
             if collection_with_diffs[collection_name] > 0.99:
@@ -432,7 +389,7 @@ def bara(files, match, unmatch, serve):
     def mk_summary_table():
         rows = []
         for collection_name, figs in sorted(
-            collection_figs.items(),
+            collection_plots.items(),
             key=lambda item: item[0].lstrip("_"),
         ):
             if collection_name in collection_with_diffs:
@@ -506,9 +463,8 @@ def bara(files, match, unmatch, serve):
               source.selected.indices = [];
               return;
             }
-            const filename = source.data["filename"][idx[0]];
-            window.location.hash = "#" + filename;
-            fetchAndReplaceBokehDocument(filename);
+            // The hashchange handler in index.html loads the collection page.
+            window.location.hash = "#" + source.data["filename"][idx[0]];
           }
         """))
         return table
@@ -518,8 +474,8 @@ def bara(files, match, unmatch, serve):
         dropdown.js_on_change("value", CustomJS(code="""
           console.log('dropdown: ' + this.value, this.toString())
           if (this.value != "") {
+            // The hashchange handler in index.html loads the collection page.
             window.location.hash = "#" + this.value;
-            fetchAndReplaceBokehDocument(this.value);
           } else {
             // Empty option selected: navigate back to the index page.
             window.location.hash = "";
@@ -527,42 +483,93 @@ def bara(files, match, unmatch, serve):
         """))
         return dropdown
 
-    def mk_dropdown_minimal(value=""):
-        # Embed only the currently selected option; the full list is stored once
-        # in index.html's JavaScript and restored client-side after each load.
-        # This avoids repeating a ~54 KB options list in every .json.gz file.
-        label = next((lbl for val, lbl in options if val == value), value)
-        minimal_options = [("", "")] + ([(value, label)] if value else [])
-        dropdown = Select(title="Select branch (**** < 67% CL, ..., * > 99% CL stat. equiv.):", value=value, options=minimal_options)
-        dropdown.js_on_change("value", CustomJS(code="""
-          console.log('dropdown: ' + this.value, this.toString())
-          if (this.value != "") {
-            window.location.hash = "#" + this.value;
-            fetchAndReplaceBokehDocument(this.value);
-          } else {
-            // Empty option selected: navigate back to the index page.
-            window.location.hash = "";
-          }
-        """))
-        return dropdown
 
     from bokeh.layouts import column
-    from bokeh.embed import json_item
     import json
 
     os.makedirs("capybara-reports", exist_ok=True)
 
-    for collection_name, figs in collection_figs.items():
-        item = column(
-          mk_dropdown_minimal(collection_name),
-          gridplot(figs, ncols=3, width=400, height=300),
-        )
-
+    for collection_name, plots in collection_plots.items():
         with gzip.open(f"capybara-reports/{to_filename(collection_name)}.json.gz", "wt") as fp:
-            json.dump(json_item(item), fp, separators=(',', ':'))
+            json.dump({"collection": collection_name, "plots": plots}, fp, separators=(',', ':'))
 
-    curdoc().js_on_event(DocumentReady, CustomJS(args={"all_options": options}, code="""
+    curdoc().js_on_event(DocumentReady, CustomJS(args={"all_options": options, "vis_params": _VIS_PARAMS}, code="""
       window._bokehSelectOptions = all_options;
+
+      // Build the layout for one collection page from its compact .json.gz
+      // data: a branch dropdown above a grid of histograms (one per leaf, one
+      // step line with a sqrt(N) error band per input file).
+      function buildCollectionLayout(item, location) {
+        const {figure, gridplot} = Bokeh.Plotting;
+        const figs = item.plots.map(function(plot) {
+          const opts = {x_axis_label: plot.x_axis_label, y_axis_label: "Entries"};
+          if (plot.x_range) {
+            opts.x_range = new Bokeh.Range1d({start: plot.x_range[0], end: plot.x_range[1], bounds: plot.x_range});
+          }
+          if (plot.y_range) {
+            opts.y_range = new Bokeh.Range1d({start: plot.y_range[0], end: plot.y_range[1], bounds: plot.y_range});
+          }
+          const fig = figure(opts);
+          if (plot.x_format) {
+            fig.xaxis.formatter = new Bokeh.PrintfTickFormatter({format: plot.x_format});
+          }
+          for (const series of plot.series) {
+            const [color, line_width, line_dash, hatch_pattern] = vis_params[series.style];
+            // Bin edges plus a repeated last count so that the final bin is
+            // drawn by the "after" step mode.
+            const nbins = series.counts.length;
+            const x = new Float64Array(nbins + 1);
+            const y = new Float64Array(nbins + 1);
+            const y1 = new Float64Array(nbins + 1);
+            const y2 = new Float64Array(nbins + 1);
+            for (let i = 0; i <= nbins; i++) {
+              const n = series.counts[Math.min(i, nbins - 1)];
+              x[i] = plot.x_min + plot.x_width * (i / nbins);
+              y[i] = n;
+              y1[i] = n - Math.sqrt(n);
+              y2[i] = n + Math.sqrt(n);
+            }
+            const source = new Bokeh.ColumnDataSource({data: {x, y, y1, y2}});
+            const step_r = fig.step({
+              x: {field: "x"}, y: {field: "y"}, mode: "after", source,
+              legend_label: series.legend_label,
+              line_color: color, line_width, line_dash,
+            });
+            step_r.nonselection_glyph = step_r.glyph;
+            const varea_r = fig.varea_step({
+              x: {field: "x"}, y1: {field: "y1"}, y2: {field: "y2"}, step_mode: "after", source,
+              legend_label: series.legend_label,
+              fill_color: hatch_pattern == " " ? color : null,
+              fill_alpha: 0.25,
+              hatch_color: color, hatch_alpha: 0.5, hatch_pattern,
+            });
+            varea_r.nonselection_glyph = varea_r.glyph;
+          }
+          if (plot.series.length > 0) {
+            fig.legend.background_fill_alpha = 0.5; // make legend more transparent
+            fig.legend.location = "top_left"; // left-align so glyph markers stay inside the canvas
+          }
+          return fig;
+        });
+        const dropdown = new Bokeh.Widgets.Select({
+          title: "Select branch (**** < 67% CL, ..., * > 99% CL stat. equiv.):",
+          value: location,
+          options: window._bokehSelectOptions,
+        });
+        dropdown.on_change(dropdown.properties.value, function() {
+          if (dropdown.value != "") {
+            // onhashchange loads the collection page.
+            window.location.hash = "#" + dropdown.value;
+          } else {
+            // Empty option selected: navigate back to the index page.
+            window.location.hash = "";
+          }
+        });
+        return new Bokeh.Column({children: [
+          dropdown,
+          gridplot(figs, {ncols: 3, width: 400, height: 300}),
+        ]});
+      }
 
       // Record whether a modifier key was held for the most recent click so the
       // table row-selection handler can tell a plain click (navigate this tab)
@@ -583,16 +590,9 @@ def bara(files, match, unmatch, serve):
             const decompressedResponse = new Response(decompressedStream);
             const item = await decompressedResponse.json();
 
-            Bokeh.documents[0].replace_with_json(item.doc);
-
-            // Restore the full options list to the newly loaded Select widget.
-            for (const [, model] of Bokeh.documents[0]._all_models) {
-              if (model.options instanceof Array) {
-                model.options = window._bokehSelectOptions;
-                model.value = location;
-                break;
-              }
-            }
+            const doc = Bokeh.documents[0];
+            doc.clear();
+            doc.add_root(buildCollectionLayout(item, location));
           })
           .catch(function(error) {
             console.error('Fetch or decompression failed:', error);
@@ -750,12 +750,14 @@ def bara(files, match, unmatch, serve):
       window.onhashchange();
       setupSortPersistence();
     """))
-    output_file(filename="capybara-reports/index.html", title="ePIC capybara report")
+    # bokeh-api provides the BokehJS plotting API used by buildCollectionLayout()
+    resources = Resources(mode="cdn", components=[*Resources._default_components, "bokeh-api"])
+    output_file(filename="capybara-reports/index.html", title="ePIC capybara report", mode="cdn")
     save(column(
         mk_dropdown(),
         mk_summary_table(),
         sizing_mode="stretch_height",
-    ))
+    ), resources=resources)
 
     if serve:
         os.chdir("capybara-reports/")
