@@ -143,6 +143,36 @@ def match_filter(key, match, unmatch):
     return accept
 
 
+def _flat_numpy(a):
+    """Flatten an awkward array of numbers into a numpy array."""
+    return ak.to_numpy(ak.flatten(a, axis=None))
+
+
+def _contents_differ(a, b, flat_a, flat_b):
+    """Check whether two arrays differ in structure or in any non-NaN value.
+
+    A NaN compares equal to anything, as in the original check
+    ``ak.any(ak.nan_to_none(a) != ak.nan_to_none(b))``.
+    """
+    if a.layout.minmax_depth != (2, 2) or b.layout.minmax_depth != (2, 2):
+        return bool(
+            (ak.num(a, axis=0) != ak.num(b, axis=0))
+            or ak.any(ak.num(a, axis=1) != ak.num(b, axis=1))
+            or ak.any(ak.nan_to_none(a) != ak.nan_to_none(b))
+        )
+    if len(a) != len(b):
+        return True
+    if not np.array_equal(ak.to_numpy(ak.num(a, axis=1)), ak.to_numpy(ak.num(b, axis=1))):
+        return True
+    ne = flat_a != flat_b
+    if flat_a.dtype.kind == "f":
+        ne &= ~np.isnan(flat_a)
+    if flat_b.dtype.kind == "f":
+        ne &= ~np.isnan(flat_b)
+    return bool(ne.any())
+
+
+
 @click.command()
 @click.argument("files", type=click.File('rb'), nargs=-1)
 @click.option(
@@ -196,10 +226,11 @@ def bara(files, match, unmatch, serve):
     collection_matching_count = {}
 
     for key in sorted(arr.keys()):
-        if any("string" in str(ak.type(a)) for a in arr[key].values()):
+        types = [str(ak.type(a)) for a in arr[key].values()]
+        if any("string" in t for t in types):
             click.echo(f"String value detected for key \"{key}\". Skipping...")
             continue
-        if any("bool" in str(ak.type(a)) for a in arr[key].values()):
+        if any("bool" in t for t in types):
             click.echo(f"Bool value detected for key \"{key}\". Skipping...")
             continue
         if any(a.layout.minmax_depth[0] < 2 for a in arr[key].values()):
@@ -207,27 +238,24 @@ def bara(files, match, unmatch, serve):
             print(f"Skipping non-array branch \"{key}\"")
             continue
 
-        x_min = min(filter(
-            lambda v: v is not None,
-            map(lambda a: ak.min(ak.mask(a, np.isfinite(a))), arr[key].values())
-        ), default=None)
+        # Flatten each array to numpy once, and reuse it below for the axis
+        # range, the comparisons and the histograms: awkward operations have
+        # a large per-call overhead compared to the small arrays at hand.
+        flat = {_file: _flat_numpy(a) for _file, a in arr[key].items()}
+        finite = [x[np.isfinite(x)] for x in flat.values()]
+        finite = [x for x in finite if x.size > 0]
+
+        x_min = min((x.min() for x in finite), default=None)
         if x_min is None:
             continue
         nbins = 10
 
-        if (any("* uint" in str(ak.type(a)) for a in arr[key].values())
-           or any("* int" in str(ak.type(a)) for a in arr[key].values())):
-            x_max = max(filter(
-                lambda v: v is not None,
-                map(lambda a: ak.max(ak.mask(a, np.isfinite(a))), arr[key].values())
-            ), default=None)
+        if any("* uint" in t or "* int" in t for t in types):
+            x_max = max((x.max() for x in finite), default=None)
             x_range = integer_axis_range(x_min, x_max)
             nbins = int(min(100, x_range))
         else:
-            x_range = max(filter(
-                lambda v: v is not None,
-                map(lambda a: ak.max(ak.mask(a - x_min, np.isfinite(a))), arr[key].values())
-            ), default=None)
+            x_range = max(((x - x_min).max() for x in finite), default=None)
             x_range = x_range * 1.1
 
         if x_range == 0:
@@ -250,6 +278,7 @@ def bara(files, match, unmatch, serve):
         y_max = 0
 
         prev_file_arr = None
+        prev_flat = None
 
         leaf_min_pvalue = 1.0
         if set(arr[key].keys()) != set(files):
@@ -263,22 +292,17 @@ def bara(files, match, unmatch, serve):
             if _file not in arr[key]:
                 continue
             file_arr = arr[key][_file]
+            flat_a = flat[_file]
 
             # diff, KS and Anderson-Darling k-sample tests
             pvalue = None
             ks_pvalue = None
             ad_pvalue = None
             if prev_file_arr is not None:
-                if ((ak.num(file_arr, axis=0) != ak.num(prev_file_arr, axis=0))
-                   or ak.any(ak.num(file_arr, axis=1)
-                             != ak.num(prev_file_arr, axis=1))
-                   or ak.any(ak.nan_to_none(file_arr)
-                             != ak.nan_to_none(prev_file_arr))):
-                    if (ak.num(ak.flatten(file_arr, axis=None), axis=0) > 0 and
-                        ak.num(ak.flatten(prev_file_arr, axis=None), axis=0) > 0):
+                flat_b = prev_flat
+                if _contents_differ(file_arr, prev_file_arr, flat_a, flat_b):
+                    if len(flat_a) > 0 and len(flat_b) > 0:
                         # We can only apply the tests on non-empty arrays
-                        flat_a = ak.to_numpy(ak.flatten(file_arr, axis=None))
-                        flat_b = ak.to_numpy(ak.flatten(prev_file_arr, axis=None))
                         # Fast path: identical flattened contents
                         if (flat_a.shape == flat_b.shape
                                 and np.array_equal(flat_a, flat_b)):
@@ -342,7 +366,7 @@ def bara(files, match, unmatch, serve):
                 .Reg(nbins, 0, x_range, name="x", label=key)
                 .Int64()
             )
-            h.fill(x=ak.flatten(file_arr - x_min, axis=None))
+            h.fill(x=flat_a - x_min)
 
             ys, _ = h.to_numpy()
             y0 = np.concatenate([ys, [ys[-1]]])
@@ -359,6 +383,7 @@ def bara(files, match, unmatch, serve):
 
             y_max = max(y_max, np.max(y0 + np.sqrt(y0)))
             prev_file_arr = file_arr
+            prev_flat = flat_a
 
         if leaf_min_pvalue == 1.0:
             collection_matching_count[branch_name] = collection_matching_count.get(branch_name, 0) + 1
