@@ -12,7 +12,7 @@ from bokeh.models import ColumnDataSource
 from bokeh.plotting import output_file, save
 from bokeh.resources import Resources
 from hist import Hist
-from scipy.stats import PermutationMethod, anderson_ksamp, kstest
+from scipy.stats import kstest, permutation_test
 
 from ..util import integer_axis_range, skip_common_prefix
 
@@ -43,6 +43,91 @@ def _ad_rng(key):
     import hashlib
     digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
     return np.random.default_rng(int.from_bytes(digest, "little"))
+
+
+def _ad_midrank_permutation_pvalue(a, b, n_resamples, batch, rng):
+    """Permutation p-value of the 2-sample midrank Anderson-Darling test.
+
+    Returns the same value (bit for bit, and of the same dtype) as::
+
+        anderson_ksamp([a, b], variant="midrank",
+                       method=PermutationMethod(n_resamples=n_resamples, batch=batch, rng=rng)).pvalue
+
+    and consumes ``rng`` the same way, but evaluates the statistic for a whole
+    batch of permutations at once. ``anderson_ksamp`` passes a non-vectorized
+    statistic to ``permutation_test``, which then calls it once per
+    permutation; that loop dominated the runtime of the comparison.
+
+    The permutations are drawn by ``permutation_test`` independently of the
+    statistic, so passing it the index of each observation in the sorted
+    unique values (instead of the values themselves) reproduces the same
+    null distribution. The indices are encoded in the floating point dtype
+    that scipy would use for the values, so that the p-value is computed in
+    the same precision.
+
+    Raises ValueError in the same cases as ``anderson_ksamp``.
+    """
+    samples = [np.asarray(a), np.asarray(b)]
+    pooled = np.hstack(samples)
+    Z = np.sort(pooled)
+    N = Z.size
+    Zstar, inv = np.unique(pooled, return_inverse=True)
+    if Zstar.size < 2:
+        raise ValueError("anderson_ksamp needs more than one distinct observation")
+    n = np.array([sample.size for sample in samples])
+    if np.any(n == 0):
+        raise ValueError("anderson_ksamp encountered sample without observations")
+    M = Zstar.size
+
+    # Permutation-invariant terms of scipy.stats._morestats._anderson_ksamp_midrank
+    Z_ssorted_left = Z.searchsorted(Zstar, 'left')
+    if N == M:
+        lj = 1.
+    else:
+        lj = Z.searchsorted(Zstar, 'right') - Z_ssorted_left
+    Bj = Z_ssorted_left + lj / 2.
+    lj_N = lj / float(N)
+    Bjn = [Bj * n[i] for i in range(len(samples))]
+    denom = Bj * (N - Bj) - N * lj / 4.
+
+    def statistic(*idx_samples, axis=-1):
+        A2akN = 0.
+        for i, idx in enumerate(idx_samples):
+            idx = np.asarray(idx).astype(np.intp)
+            squeeze = idx.ndim == 1
+            idx = np.atleast_2d(idx)
+            nb = idx.shape[0]
+            # Number of observations of each unique value, per permutation
+            idx += M * np.arange(nb)[:, None]
+            counts = np.bincount(idx.ravel(), minlength=nb * M).reshape(nb, M)
+            # Same floating point operations, in the same order, as
+            # _anderson_ksamp_midrank, where Mij = searchsorted(right) - fij / 2
+            x = np.cumsum(counts, axis=-1, dtype=float)
+            x -= counts / 2.
+            x *= N
+            x -= Bjn[i]
+            np.square(x, out=x)
+            x = np.multiply(lj_N, x, out=x)
+            x /= denom
+            s = x.sum(axis=-1) / n[i]
+            A2akN = A2akN + (s[0] if squeeze else s)
+        A2akN *= (N - 1.) / N
+        return A2akN
+
+    # Same promotion as scipy's xp_result_type(*samples, force_floating=True):
+    # float32 stays float32, integers become float64.
+    float_dtype = np.result_type(*samples, 1.0)
+    data = [inv[:n[0]].astype(float_dtype), inv[n[0]:].astype(float_dtype)]
+    # The permutations are drawn one at a time regardless of the batch size,
+    # so it does not affect the result. Keep the (batch, M) temporaries of the
+    # statistic small enough to stay in cache: this is ~2x faster for large
+    # samples than batches of 200, and scales better across processes.
+    batch = min(batch or n_resamples, max(1, (1 << 19) // M))
+    res = permutation_test(
+        data, statistic, n_resamples=n_resamples, batch=batch, rng=rng,
+        alternative="greater", vectorized=True,
+    )
+    return res.pvalue
 
 
 
@@ -257,19 +342,18 @@ def bara(files, match, unmatch, serve):
                                 # anderson_ksamp fails if all samples are
                                 # identical or if there are too few distinct
                                 # values.
-                                ad_result = anderson_ksamp(
-                                    [ad_a, ad_b],
+                                ad_pvalue = float(_ad_midrank_permutation_pvalue(
+                                    ad_a, ad_b,
                                     # n_resamples sets p-value resolution;
                                     # batch bounds peak memory (permutations
                                     # are otherwise materialized all at once,
                                     # which OOMs on large samples).
+                                    n_resamples=999, batch=200,
                                     # Seed the permutation RNG from the same
                                     # per-key stream used for subsampling so
                                     # the reported p-value is reproducible.
-                                    method=PermutationMethod(n_resamples=999, batch=200, rng=rng),
-                                    variant="midrank",
-                                )
-                                ad_pvalue = float(ad_result.pvalue)
+                                    rng=rng,
+                                ))
                             except (ValueError, TypeError):
                                 ad_pvalue = None
                         if ad_pvalue is None:
