@@ -152,23 +152,27 @@ def bara(files, match, unmatch, serve):
     unmatch = list(map(re.compile, unmatch))
 
     for _file in files:
-        tree = uproot.open(_file)["events"]
+        # Close each file explicitly. With uproot 5.7.8 on Python 3.13, a file
+        # opened from a file object and left for the garbage collector makes the
+        # interpreter hang at exit: https://github.com/scikit-hep/uproot/issues/1866
+        with uproot.open(_file) as root_file:
+            tree = root_file["events"]
 
-        sort_by_evtnum = None
-        for evtnum_key in ["EventHeader/EventHeader.eventNumber", "EventHeader.eventNumber"]:
-            if evtnum_key in tree.keys(recursive=True):
-                evtnum = tree[evtnum_key].array()
-                sort_by_evtnum = ak.argsort(ak.flatten(evtnum))
-                break
+            sort_by_evtnum = None
+            for evtnum_key in ["EventHeader/EventHeader.eventNumber", "EventHeader.eventNumber"]:
+                if evtnum_key in tree.keys(recursive=True):
+                    evtnum = tree[evtnum_key].array()
+                    sort_by_evtnum = ak.argsort(ak.flatten(evtnum))
+                    break
 
-        for key in tree.keys(recursive=True):
-            if not key.startswith("PARAMETERS") and _is_leaf(tree[key]):
-                normalized = _normalize_key(key)
-                if match_filter(normalized, match, unmatch):
-                    val = tree[key].array()
-                    if sort_by_evtnum is not None:
-                        val = val[sort_by_evtnum]
-                    arr.setdefault(normalized, {})[_file] = val
+            for key in tree.keys(recursive=True):
+                if not key.startswith("PARAMETERS") and _is_leaf(tree[key]):
+                    normalized = _normalize_key(key)
+                    if match_filter(normalized, match, unmatch):
+                        val = tree[key].array()
+                        if sort_by_evtnum is not None:
+                            val = val[sort_by_evtnum]
+                        arr.setdefault(normalized, {})[_file] = val
 
     paths = skip_common_prefix([_file.name.split("/") for _file in files])
     paths = skip_common_prefix([reversed(list(path)) for path in paths])
