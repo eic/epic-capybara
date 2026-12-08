@@ -706,7 +706,12 @@ def bara(files, match, unmatch, serve):
           }
         });
         view.grid.setSortColumns(slickSort);
-        view.data.sort(dataSort);
+        // Bokeh >= 3.x renamed TableDataProvider.sort() to sort_data().
+        if (typeof view.data.sort_data === "function") {
+          view.data.sort_data(dataSort);
+        } else {
+          view.data.sort(dataSort);
+        }
         view.grid.invalidate();
         view.grid.render();
         view.model.update_sort_columns(dataSort);
@@ -723,9 +728,11 @@ def bara(files, match, unmatch, serve):
         }
         var query = parseHash().query;
         var initial = parseSort(query);
-        if (initial.length > 0) {
-          applySortToTable(initial);
+        if (initial.length === 0) {
+          // Default: most significant AD differences first.
+          initial = [{ field: "ad_pvalue", sortAsc: true }];
         }
+        applySortToTable(initial);
         view.grid.onSort.subscribe(function(_event, args) {
           var cols = (args.sortCols || []).map(function(sc) {
             return { field: sc.sortCol.field, sortAsc: sc.sortAsc };
