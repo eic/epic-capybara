@@ -49,6 +49,8 @@ def _ad_rng(key):
 # scipy's ks_2samp uses the exact p-value up to this sample size, and the
 # asymptotic one above it.
 _KS_MAX_AUTO_N = 10_000
+# Number of values per Hist.fill() call
+_FILL_CHUNK = 1 << 22
 # Number of points at which _ks_2samp_pvalue evaluates the two ECDFs at once.
 _KS_CHUNK = 1 << 20
 
@@ -186,7 +188,11 @@ def _contents_differ(a, b, flat_a, flat_b):
 
 
 def _iter_leaves(files, match, unmatch):
-    """Yield ``(key, {file: array})`` for every leaf, in sorted key order.
+    """Yield ``(key, load)`` for every leaf, in sorted key order.
+
+    ``load()`` returns ``{file: array}`` for the leaf, from every file that
+    has it. The caller drops the arrays of the previous leaf before calling
+    it, so that only one leaf is in memory at a time.
 
     Only one leaf is read at a time, from every file that has it, so that peak
     memory is set by the largest leaf rather than by the whole file. Reading
@@ -220,7 +226,7 @@ def _iter_leaves(files, match, unmatch):
                     if match_filter(normalized, match, unmatch):
                         leaf_keys[_file][normalized] = key
 
-        for normalized in sorted(set().union(*leaf_keys.values())):
+        def load(normalized):
             key_arr = {}
             for _file in files:
                 if normalized not in leaf_keys[_file]:
@@ -229,8 +235,10 @@ def _iter_leaves(files, match, unmatch):
                 if sort_by_evtnum[_file] is not None:
                     val = val[sort_by_evtnum[_file]]
                 key_arr[_file] = val
-            yield normalized, key_arr
-            del key_arr, val
+            return key_arr
+
+        for normalized in sorted(set().union(*leaf_keys.values())):
+            yield normalized, lambda: load(normalized)
 
 
 @click.command()
@@ -262,7 +270,10 @@ def bara(files, match, unmatch, serve):
     collection_ad_pvalue = {}
     collection_matching_count = {}
 
-    for key, key_arr in _iter_leaves(files, match, unmatch):
+    for key, load in _iter_leaves(files, match, unmatch):
+        # Drop the arrays of the previous leaf before reading this one
+        key_arr = flat = file_arr = prev_file_arr = flat_a = flat_b = prev_flat = None
+        key_arr = load()
         types = [str(ak.type(a)) for a in key_arr.values()]
         if any("string" in t for t in types):
             click.echo(f"String value detected for key \"{key}\". Skipping...")
@@ -279,20 +290,32 @@ def bara(files, match, unmatch, serve):
         # range, the comparisons and the histograms: awkward operations have
         # a large per-call overhead compared to the small arrays at hand.
         flat = {_file: _flat_numpy(a) for _file, a in key_arr.items()}
-        finite = [x[np.isfinite(x)] for x in flat.values()]
-        finite = [x for x in finite if x.size > 0]
+        # Minimum and maximum of the finite values of each file, without
+        # copying the finite values out
+        finite_min, finite_max = [], []
+        for x in flat.values():
+            mask = np.isfinite(x)
+            if mask.all():
+                if x.size > 0:
+                    finite_min.append(x.min())
+                    finite_max.append(x.max())
+            elif mask.any():
+                finite_min.append(x.min(where=mask, initial=np.inf))
+                finite_max.append(x.max(where=mask, initial=-np.inf))
+            del mask
 
-        x_min = min((x.min() for x in finite), default=None)
+        x_min = min(finite_min, default=None)
         if x_min is None:
             continue
         nbins = 10
 
         if any("* uint" in t or "* int" in t for t in types):
-            x_max = max((x.max() for x in finite), default=None)
+            x_max = max(finite_max, default=None)
             x_range = integer_axis_range(x_min, x_max)
             nbins = int(min(100, x_range))
         else:
-            x_range = max(((x - x_min).max() for x in finite), default=None)
+            # Subtracting x_min is monotonic, so this is the maximum of x - x_min
+            x_range = max((x_max - x_min for x_max in finite_max), default=None)
             x_range = x_range * 1.1
 
         if x_range == 0:
@@ -403,7 +426,9 @@ def bara(files, match, unmatch, serve):
                 .Reg(nbins, 0, x_range, name="x", label=key)
                 .Int64()
             )
-            h.fill(x=flat_a - x_min)
+            # Fill in chunks to bound the temporary copies
+            for start in range(0, len(flat_a), _FILL_CHUNK):
+                h.fill(x=flat_a[start:start + _FILL_CHUNK] - x_min)
 
             ys, _ = h.to_numpy()
             y0 = np.concatenate([ys, [ys[-1]]])
