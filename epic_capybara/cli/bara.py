@@ -13,7 +13,7 @@ from bokeh.models import ColumnDataSource
 from bokeh.plotting import output_file, save
 from bokeh.resources import Resources
 from hist import Hist
-from scipy.stats import PermutationMethod, anderson_ksamp, kstest
+from scipy.stats import PermutationMethod, anderson_ksamp, kstest, kstwo
 
 from ..util import integer_axis_range, skip_common_prefix
 
@@ -44,6 +44,60 @@ def _ad_rng(key):
     import hashlib
     digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
     return np.random.default_rng(int.from_bytes(digest, "little"))
+
+
+# scipy's ks_2samp uses the exact p-value up to this sample size, and the
+# asymptotic one above it.
+_KS_MAX_AUTO_N = 10_000
+# Number of points at which _ks_2samp_pvalue evaluates the two ECDFs at once.
+_KS_CHUNK = 1 << 20
+
+
+def _ks_2samp_pvalue(a, b):
+    """Two-sample, two-sided KS p-value, as ``kstest(a, b).pvalue``.
+
+    scipy's ks_2samp builds several arrays as long as both samples together
+    (ranks, both ECDFs, their difference), which takes about 45 bytes per
+    value: over 2 GB for the 30M calorimeter hit contributions of 500 DIS
+    events. For large samples, compute the same statistic in bounded memory,
+    by evaluating the ECDFs at chunks of the sorted samples, and the same
+    asymptotic p-value. Small samples, and samples with NaNs (which scipy
+    propagates), go to scipy.
+    """
+    n1, n2 = len(a), len(b)
+    if max(n1, n2) <= _KS_MAX_AUTO_N:
+        return kstest(a, b).pvalue
+    dtype = np.result_type(a, b)
+    if dtype.kind == "f":
+        if np.isnan(a).any() or np.isnan(b).any():
+            return kstest(a, b).pvalue
+    else:
+        dtype = np.dtype(np.float64)
+    a = np.sort(a)
+    b = np.sort(b)
+
+    def ecdf(counts, n):
+        # Same values as scipy's np.linspace(0, 1, n + 1, dtype=dtype)[counts]
+        cdf = counts * (1.0 / n)
+        cdf[counts == n] = 1.0
+        return cdf.astype(dtype)
+
+    min_diff = max_diff = None
+    for sample in (a, b):
+        for start in range(0, len(sample), _KS_CHUNK):
+            x = sample[start:start + _KS_CHUNK]
+            diff = (ecdf(np.searchsorted(a, x, side="right"), n1)
+                    - ecdf(np.searchsorted(b, x, side="right"), n2))
+            lo, hi = diff.min(), diff.max()
+            min_diff = lo if min_diff is None else min(min_diff, lo)
+            max_diff = hi if max_diff is None else max(max_diff, hi)
+    min_s = np.clip(-min_diff, 0., 1.)
+    d = np.asarray(min_s if min_s > max_diff else max_diff, dtype=dtype)
+
+    m, n = sorted([float(n1), float(n2)], reverse=True)
+    en = m * n / (m + n)
+    prob = np.clip(kstwo.sf(d, np.round(en)), 0, 1)
+    return np.asarray(prob, dtype=dtype)[()]
 
 
 
@@ -292,7 +346,7 @@ def bara(files, match, unmatch, serve):
                             ks_pvalue = 1.0
                             ad_pvalue = 1.0
                         else:
-                            ks_pvalue = kstest(flat_a, flat_b).pvalue
+                            ks_pvalue = _ks_2samp_pvalue(flat_a, flat_b)
                             # AD cost grows ~linearly with sample size and
                             # dominates the total runtime for high-multiplicity
                             # collections. Subsample above _AD_MAX_N per side:
