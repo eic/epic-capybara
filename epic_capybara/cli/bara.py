@@ -1,3 +1,4 @@
+import contextlib
 import gzip
 import os
 import re
@@ -12,7 +13,7 @@ from bokeh.models import ColumnDataSource
 from bokeh.plotting import output_file, save
 from bokeh.resources import Resources
 from hist import Hist
-from scipy.stats import PermutationMethod, anderson_ksamp, kstest
+from scipy.stats import PermutationMethod, anderson_ksamp, kstest, kstwo
 
 from ..util import integer_axis_range, skip_common_prefix
 
@@ -43,6 +44,62 @@ def _ad_rng(key):
     import hashlib
     digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
     return np.random.default_rng(int.from_bytes(digest, "little"))
+
+
+# scipy's ks_2samp uses the exact p-value up to this sample size, and the
+# asymptotic one above it.
+_KS_MAX_AUTO_N = 10_000
+# Number of values per Hist.fill() call
+_FILL_CHUNK = 1 << 22
+# Number of points at which _ks_2samp_pvalue evaluates the two ECDFs at once.
+_KS_CHUNK = 1 << 20
+
+
+def _ks_2samp_pvalue(a, b):
+    """Two-sample, two-sided KS p-value, as ``kstest(a, b).pvalue``.
+
+    scipy's ks_2samp builds several arrays as long as both samples together
+    (ranks, both ECDFs, their difference), which takes about 45 bytes per
+    value: over 2 GB for the 30M calorimeter hit contributions of 500 DIS
+    events. For large samples, compute the same statistic in bounded memory,
+    by evaluating the ECDFs at chunks of the sorted samples, and the same
+    asymptotic p-value. Small samples, and samples with NaNs (which scipy
+    propagates), go to scipy.
+    """
+    n1, n2 = len(a), len(b)
+    if max(n1, n2) <= _KS_MAX_AUTO_N:
+        return kstest(a, b).pvalue
+    dtype = np.result_type(a, b)
+    if dtype.kind == "f":
+        if np.isnan(a).any() or np.isnan(b).any():
+            return kstest(a, b).pvalue
+    else:
+        dtype = np.dtype(np.float64)
+    a = np.sort(a)
+    b = np.sort(b)
+
+    def ecdf(counts, n):
+        # Same values as scipy's np.linspace(0, 1, n + 1, dtype=dtype)[counts]
+        cdf = counts * (1.0 / n)
+        cdf[counts == n] = 1.0
+        return cdf.astype(dtype)
+
+    min_diff = max_diff = None
+    for sample in (a, b):
+        for start in range(0, len(sample), _KS_CHUNK):
+            x = sample[start:start + _KS_CHUNK]
+            diff = (ecdf(np.searchsorted(a, x, side="right"), n1)
+                    - ecdf(np.searchsorted(b, x, side="right"), n2))
+            lo, hi = diff.min(), diff.max()
+            min_diff = lo if min_diff is None else min(min_diff, lo)
+            max_diff = hi if max_diff is None else max(max_diff, hi)
+    min_s = np.clip(-min_diff, 0., 1.)
+    d = np.asarray(min_s if min_s > max_diff else max_diff, dtype=dtype)
+
+    m, n = sorted([float(n1), float(n2)], reverse=True)
+    en = m * n / (m + n)
+    prob = np.clip(kstwo.sf(d, np.round(en)), 0, 1)
+    return np.asarray(prob, dtype=dtype)[()]
 
 
 
@@ -130,6 +187,60 @@ def _contents_differ(a, b, flat_a, flat_b):
 
 
 
+def _iter_leaves(files, match, unmatch):
+    """Yield ``(key, load)`` for every leaf, in sorted key order.
+
+    ``load()`` returns ``{file: array}`` for the leaf, from every file that
+    has it. The caller drops the arrays of the previous leaf before calling
+    it, so that only one leaf is in memory at a time.
+
+    Only one leaf is read at a time, from every file that has it, so that peak
+    memory is set by the largest leaf rather than by the whole file. Reading
+    every leaf up front kept the full uncompressed contents of all inputs in
+    memory at once (about 20 MB per event for DIS events with calorimeter
+    hits), which ran out of memory on CI runners.
+    """
+    # Close each file explicitly. With uproot 5.7.8 on Python 3.13, a file
+    # opened from a file object and left for the garbage collector makes the
+    # interpreter hang at exit: https://github.com/scikit-hep/uproot/issues/1866
+    with contextlib.ExitStack() as stack:
+        trees = {}
+        sort_by_evtnum = {}
+        leaf_keys = {}
+        for _file in files:
+            root_file = stack.enter_context(uproot.open(_file))
+            tree = root_file["events"]
+            trees[_file] = tree
+
+            sort_by_evtnum[_file] = None
+            for evtnum_key in ["EventHeader/EventHeader.eventNumber", "EventHeader.eventNumber"]:
+                if evtnum_key in tree.keys(recursive=True):
+                    evtnum = tree[evtnum_key].array()
+                    sort_by_evtnum[_file] = ak.argsort(ak.flatten(evtnum))
+                    break
+
+            leaf_keys[_file] = {}
+            for key in tree.keys(recursive=True):
+                if not key.startswith("PARAMETERS") and _is_leaf(tree[key]):
+                    normalized = _normalize_key(key)
+                    if match_filter(normalized, match, unmatch):
+                        leaf_keys[_file][normalized] = key
+
+        def load(normalized):
+            key_arr = {}
+            for _file in files:
+                if normalized not in leaf_keys[_file]:
+                    continue
+                val = trees[_file][leaf_keys[_file][normalized]].array()
+                if sort_by_evtnum[_file] is not None:
+                    val = val[sort_by_evtnum[_file]]
+                key_arr[_file] = val
+            return key_arr
+
+        for normalized in sorted(set().union(*leaf_keys.values())):
+            yield normalized, lambda: load(normalized)
+
+
 @click.command()
 @click.argument("files", type=click.File('rb'), nargs=-1)
 @click.option(
@@ -146,33 +257,8 @@ def _contents_differ(a, b, flat_a, flat_b):
     help="Run a local HTTP server to view the report"
 )
 def bara(files, match, unmatch, serve):
-    arr = {}
-
     match = list(map(re.compile, match))
     unmatch = list(map(re.compile, unmatch))
-
-    for _file in files:
-        # Close each file explicitly. With uproot 5.7.8 on Python 3.13, a file
-        # opened from a file object and left for the garbage collector makes the
-        # interpreter hang at exit: https://github.com/scikit-hep/uproot/issues/1866
-        with uproot.open(_file) as root_file:
-            tree = root_file["events"]
-
-            sort_by_evtnum = None
-            for evtnum_key in ["EventHeader/EventHeader.eventNumber", "EventHeader.eventNumber"]:
-                if evtnum_key in tree.keys(recursive=True):
-                    evtnum = tree[evtnum_key].array()
-                    sort_by_evtnum = ak.argsort(ak.flatten(evtnum))
-                    break
-
-            for key in tree.keys(recursive=True):
-                if not key.startswith("PARAMETERS") and _is_leaf(tree[key]):
-                    normalized = _normalize_key(key)
-                    if match_filter(normalized, match, unmatch):
-                        val = tree[key].array()
-                        if sort_by_evtnum is not None:
-                            val = val[sort_by_evtnum]
-                        arr.setdefault(normalized, {})[_file] = val
 
     paths = skip_common_prefix([_file.name.split("/") for _file in files])
     paths = skip_common_prefix([reversed(list(path)) for path in paths])
@@ -184,15 +270,19 @@ def bara(files, match, unmatch, serve):
     collection_ad_pvalue = {}
     collection_matching_count = {}
 
-    for key in sorted(arr.keys()):
-        types = [str(ak.type(a)) for a in arr[key].values()]
+    for key, load in _iter_leaves(files, match, unmatch):
+        # Drop the arrays of the previous leaf before reading this one
+        x = ad_a = ad_b = None
+        key_arr = flat = file_arr = prev_file_arr = flat_a = flat_b = prev_flat = None
+        key_arr = load()
+        types = [str(ak.type(a)) for a in key_arr.values()]
         if any("string" in t for t in types):
             click.echo(f"String value detected for key \"{key}\". Skipping...")
             continue
         if any("bool" in t for t in types):
             click.echo(f"Bool value detected for key \"{key}\". Skipping...")
             continue
-        if any(a.layout.minmax_depth[0] < 2 for a in arr[key].values()):
+        if any(a.layout.minmax_depth[0] < 2 for a in key_arr.values()):
             # Not possible for PODIO, here for general ROOT file support
             print(f"Skipping non-array branch \"{key}\"")
             continue
@@ -200,21 +290,33 @@ def bara(files, match, unmatch, serve):
         # Flatten each array to numpy once, and reuse it below for the axis
         # range, the comparisons and the histograms: awkward operations have
         # a large per-call overhead compared to the small arrays at hand.
-        flat = {_file: _flat_numpy(a) for _file, a in arr[key].items()}
-        finite = [x[np.isfinite(x)] for x in flat.values()]
-        finite = [x for x in finite if x.size > 0]
+        flat = {_file: _flat_numpy(a) for _file, a in key_arr.items()}
+        # Minimum and maximum of the finite values of each file, without
+        # copying the finite values out
+        finite_min, finite_max = [], []
+        for x in flat.values():
+            mask = np.isfinite(x)
+            if mask.all():
+                if x.size > 0:
+                    finite_min.append(x.min())
+                    finite_max.append(x.max())
+            elif mask.any():
+                finite_min.append(x.min(where=mask, initial=np.inf))
+                finite_max.append(x.max(where=mask, initial=-np.inf))
+            del mask
 
-        x_min = min((x.min() for x in finite), default=None)
+        x_min = min(finite_min, default=None)
         if x_min is None:
             continue
         nbins = 10
 
         if any("* uint" in t or "* int" in t for t in types):
-            x_max = max((x.max() for x in finite), default=None)
+            x_max = max(finite_max, default=None)
             x_range = integer_axis_range(x_min, x_max)
             nbins = int(min(100, x_range))
         else:
-            x_range = max(((x - x_min).max() for x in finite), default=None)
+            # Subtracting x_min is monotonic, so this is the maximum of x - x_min
+            x_range = max((x_max - x_min for x_max in finite_max), default=None)
             x_range = x_range * 1.1
 
         if x_range == 0:
@@ -240,7 +342,7 @@ def bara(files, match, unmatch, serve):
         prev_flat = None
 
         leaf_min_pvalue = 1.0
-        if set(arr[key].keys()) != set(files):
+        if set(key_arr.keys()) != set(files):
             # not every file has the key
             collection_with_diffs[branch_name] = 0.0
             leaf_min_pvalue = 0.0
@@ -248,9 +350,9 @@ def bara(files, match, unmatch, serve):
         for file_index, (_file, label) in enumerate(zip(files, labels)):
             if file_index >= len(_VIS_PARAMS):
                 break
-            if _file not in arr[key]:
+            if _file not in key_arr:
                 continue
-            file_arr = arr[key][_file]
+            file_arr = key_arr[_file]
             flat_a = flat[_file]
 
             # diff, KS and Anderson-Darling k-sample tests
@@ -268,7 +370,7 @@ def bara(files, match, unmatch, serve):
                             ks_pvalue = 1.0
                             ad_pvalue = 1.0
                         else:
-                            ks_pvalue = kstest(flat_a, flat_b).pvalue
+                            ks_pvalue = _ks_2samp_pvalue(flat_a, flat_b)
                             # AD cost grows ~linearly with sample size and
                             # dominates the total runtime for high-multiplicity
                             # collections. Subsample above _AD_MAX_N per side:
@@ -325,7 +427,9 @@ def bara(files, match, unmatch, serve):
                 .Reg(nbins, 0, x_range, name="x", label=key)
                 .Int64()
             )
-            h.fill(x=flat_a - x_min)
+            # Fill in chunks to bound the temporary copies
+            for start in range(0, len(flat_a), _FILL_CHUNK):
+                h.fill(x=flat_a[start:start + _FILL_CHUNK] - x_min)
 
             ys, _ = h.to_numpy()
             y0 = np.concatenate([ys, [ys[-1]]])
