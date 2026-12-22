@@ -1,3 +1,4 @@
+import contextlib
 import gzip
 import os
 import re
@@ -130,6 +131,54 @@ def _contents_differ(a, b, flat_a, flat_b):
 
 
 
+def _iter_leaves(files, match, unmatch):
+    """Yield ``(key, {file: array})`` for every leaf, in sorted key order.
+
+    Only one leaf is read at a time, from every file that has it, so that peak
+    memory is set by the largest leaf rather than by the whole file. Reading
+    every leaf up front kept the full uncompressed contents of all inputs in
+    memory at once (about 20 MB per event for DIS events with calorimeter
+    hits), which ran out of memory on CI runners.
+    """
+    # Close each file explicitly. With uproot 5.7.8 on Python 3.13, a file
+    # opened from a file object and left for the garbage collector makes the
+    # interpreter hang at exit: https://github.com/scikit-hep/uproot/issues/1866
+    with contextlib.ExitStack() as stack:
+        trees = {}
+        sort_by_evtnum = {}
+        leaf_keys = {}
+        for _file in files:
+            root_file = stack.enter_context(uproot.open(_file))
+            tree = root_file["events"]
+            trees[_file] = tree
+
+            sort_by_evtnum[_file] = None
+            for evtnum_key in ["EventHeader/EventHeader.eventNumber", "EventHeader.eventNumber"]:
+                if evtnum_key in tree.keys(recursive=True):
+                    evtnum = tree[evtnum_key].array()
+                    sort_by_evtnum[_file] = ak.argsort(ak.flatten(evtnum))
+                    break
+
+            leaf_keys[_file] = {}
+            for key in tree.keys(recursive=True):
+                if not key.startswith("PARAMETERS") and _is_leaf(tree[key]):
+                    normalized = _normalize_key(key)
+                    if match_filter(normalized, match, unmatch):
+                        leaf_keys[_file][normalized] = key
+
+        for normalized in sorted(set().union(*leaf_keys.values())):
+            key_arr = {}
+            for _file in files:
+                if normalized not in leaf_keys[_file]:
+                    continue
+                val = trees[_file][leaf_keys[_file][normalized]].array()
+                if sort_by_evtnum[_file] is not None:
+                    val = val[sort_by_evtnum[_file]]
+                key_arr[_file] = val
+            yield normalized, key_arr
+            del key_arr, val
+
+
 @click.command()
 @click.argument("files", type=click.File('rb'), nargs=-1)
 @click.option(
@@ -146,33 +195,8 @@ def _contents_differ(a, b, flat_a, flat_b):
     help="Run a local HTTP server to view the report"
 )
 def bara(files, match, unmatch, serve):
-    arr = {}
-
     match = list(map(re.compile, match))
     unmatch = list(map(re.compile, unmatch))
-
-    for _file in files:
-        # Close each file explicitly. With uproot 5.7.8 on Python 3.13, a file
-        # opened from a file object and left for the garbage collector makes the
-        # interpreter hang at exit: https://github.com/scikit-hep/uproot/issues/1866
-        with uproot.open(_file) as root_file:
-            tree = root_file["events"]
-
-            sort_by_evtnum = None
-            for evtnum_key in ["EventHeader/EventHeader.eventNumber", "EventHeader.eventNumber"]:
-                if evtnum_key in tree.keys(recursive=True):
-                    evtnum = tree[evtnum_key].array()
-                    sort_by_evtnum = ak.argsort(ak.flatten(evtnum))
-                    break
-
-            for key in tree.keys(recursive=True):
-                if not key.startswith("PARAMETERS") and _is_leaf(tree[key]):
-                    normalized = _normalize_key(key)
-                    if match_filter(normalized, match, unmatch):
-                        val = tree[key].array()
-                        if sort_by_evtnum is not None:
-                            val = val[sort_by_evtnum]
-                        arr.setdefault(normalized, {})[_file] = val
 
     paths = skip_common_prefix([_file.name.split("/") for _file in files])
     paths = skip_common_prefix([reversed(list(path)) for path in paths])
@@ -184,15 +208,15 @@ def bara(files, match, unmatch, serve):
     collection_ad_pvalue = {}
     collection_matching_count = {}
 
-    for key in sorted(arr.keys()):
-        types = [str(ak.type(a)) for a in arr[key].values()]
+    for key, key_arr in _iter_leaves(files, match, unmatch):
+        types = [str(ak.type(a)) for a in key_arr.values()]
         if any("string" in t for t in types):
             click.echo(f"String value detected for key \"{key}\". Skipping...")
             continue
         if any("bool" in t for t in types):
             click.echo(f"Bool value detected for key \"{key}\". Skipping...")
             continue
-        if any(a.layout.minmax_depth[0] < 2 for a in arr[key].values()):
+        if any(a.layout.minmax_depth[0] < 2 for a in key_arr.values()):
             # Not possible for PODIO, here for general ROOT file support
             print(f"Skipping non-array branch \"{key}\"")
             continue
@@ -200,7 +224,7 @@ def bara(files, match, unmatch, serve):
         # Flatten each array to numpy once, and reuse it below for the axis
         # range, the comparisons and the histograms: awkward operations have
         # a large per-call overhead compared to the small arrays at hand.
-        flat = {_file: _flat_numpy(a) for _file, a in arr[key].items()}
+        flat = {_file: _flat_numpy(a) for _file, a in key_arr.items()}
         finite = [x[np.isfinite(x)] for x in flat.values()]
         finite = [x for x in finite if x.size > 0]
 
@@ -240,7 +264,7 @@ def bara(files, match, unmatch, serve):
         prev_flat = None
 
         leaf_min_pvalue = 1.0
-        if set(arr[key].keys()) != set(files):
+        if set(key_arr.keys()) != set(files):
             # not every file has the key
             collection_with_diffs[branch_name] = 0.0
             leaf_min_pvalue = 0.0
@@ -248,9 +272,9 @@ def bara(files, match, unmatch, serve):
         for file_index, (_file, label) in enumerate(zip(files, labels)):
             if file_index >= len(_VIS_PARAMS):
                 break
-            if _file not in arr[key]:
+            if _file not in key_arr:
                 continue
-            file_arr = arr[key][_file]
+            file_arr = key_arr[_file]
             flat_a = flat[_file]
 
             # diff, KS and Anderson-Darling k-sample tests
