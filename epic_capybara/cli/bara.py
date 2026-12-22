@@ -272,6 +272,7 @@ def bara(files, match, unmatch, serve):
 
     for key, load in _iter_leaves(files, match, unmatch):
         # Drop the arrays of the previous leaf before reading this one
+        x = ad_a = ad_b = None
         key_arr = flat = file_arr = prev_file_arr = flat_a = flat_b = prev_flat = None
         key_arr = load()
         types = [str(ak.type(a)) for a in key_arr.values()]
